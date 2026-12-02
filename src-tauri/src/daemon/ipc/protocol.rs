@@ -19,6 +19,20 @@ pub enum Request {
     /// Foreground asks the daemon to disable takeover for the named app. The
     /// daemon stops that app's worker and may exit if no workers remain.
     DropTakeover { app_type: String },
+    SetCodexAggregation {
+        default: String,
+        members: Vec<String>,
+        codex_home: std::path::PathBuf,
+        config_identity: String,
+    },
+    EnableCodexAggregation {
+        codex_home: std::path::PathBuf,
+        config_identity: String,
+    },
+    DisableCodexAggregation {
+        codex_home: std::path::PathBuf,
+        config_identity: String,
+    },
     /// Foreground asks for current daemon + worker state.
     Status,
     /// Worker → daemon, sent once on worker startup. Identifies the bound

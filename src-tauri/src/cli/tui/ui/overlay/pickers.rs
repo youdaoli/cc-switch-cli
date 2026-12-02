@@ -13,6 +13,85 @@ const SESSION_PROJECT_PICKER_WIDTH: u16 = 86;
 const SESSION_PROJECT_PICKER_HEIGHT: u16 = 24;
 const SESSION_PROJECT_PICKER_WIDE_MIN_WIDTH: u16 = 64;
 
+pub(super) fn render_codex_aggregation_overlay(
+    frame: &mut Frame<'_>,
+    content_area: Rect,
+    theme: &theme::Theme,
+    data: &UiData,
+    overlay: &Overlay,
+) {
+    let Overlay::CodexAggregation {
+        selected,
+        default,
+        members,
+        active,
+        model_count,
+        dirty,
+    } = overlay
+    else {
+        return;
+    };
+    let body = overlay_frame_at(
+        frame,
+        centered_rect_fixed(76, 19, content_area),
+        theme,
+        crate::t!("Codex Aggregation", "Codex 聚合"),
+        &[
+            ("↑↓", texts::tui_key_select()),
+            ("d", crate::t!("default", "设为默认")),
+            ("Space", texts::tui_key_add_remove()),
+            ("Enter", crate::t!("save", "保存")),
+            (
+                "a",
+                if *active {
+                    crate::t!("disable", "关闭")
+                } else {
+                    crate::t!("enable", "启用")
+                },
+            ),
+            ("?", crate::t!("help", "帮助")),
+        ],
+        overlay_border_style(theme, false),
+    );
+    let [status, list] = Layout::vertical([Constraint::Length(1), Constraint::Min(0)]).areas(body);
+    let state = if *active {
+        crate::t!(
+            format!("Active · {model_count} models"),
+            format!("运行中 · {model_count} 个模型")
+        )
+    } else {
+        crate::t!("Disabled", "已关闭").into()
+    };
+    let dirty = if *dirty {
+        crate::t!(" · Unsaved changes", " · 有未保存的更改")
+    } else {
+        ""
+    };
+    frame.render_widget(
+        Paragraph::new(format!("{state}{dirty}")).style(Style::default().fg(theme.dim)),
+        status,
+    );
+    let rows = data.providers.rows.iter().map(|row| {
+        let marker = if default.as_ref() == Some(&row.id) {
+            crate::t!("[default]", "[默认]")
+        } else if members.contains(&row.id) {
+            "[✓]"
+        } else {
+            "[ ]"
+        };
+        ListItem::new(format!("{marker} {}", row.provider.name))
+    });
+    let mut state =
+        ListState::default().with_selected((!data.providers.rows.is_empty()).then_some(*selected));
+    frame.render_stateful_widget(
+        List::new(rows)
+            .highlight_symbol("> ")
+            .highlight_style(Style::default().add_modifier(Modifier::BOLD)),
+        list,
+        &mut state,
+    );
+}
+
 pub(super) fn render_codex_reasoning_picker_overlay(
     frame: &mut Frame<'_>,
     content_area: Rect,

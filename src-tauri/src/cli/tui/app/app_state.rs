@@ -2,6 +2,12 @@ use super::*;
 
 #[derive(Debug, Clone)]
 pub enum Action {
+    CodexAggregationOpen,
+    CodexAggregationSave {
+        default: String,
+        members: Vec<String>,
+    },
+    CodexAggregationEnable(bool),
     None,
     #[allow(dead_code)]
     ReloadData,

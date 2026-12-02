@@ -4347,6 +4347,7 @@ impl Toast {
 
 #[derive(Debug, Clone)]
 pub enum ConfirmAction {
+    CodexAggregationEnable,
     ClaudeCopyInactive,
     ClaudeEditorConflict {
         submit: EditorSubmit,
@@ -4664,6 +4665,14 @@ impl McpKeyValueEntryEditorState {
 
 #[derive(Debug, Clone)]
 pub enum Overlay {
+    CodexAggregation {
+        selected: usize,
+        default: Option<String>,
+        members: Vec<String>,
+        active: bool,
+        model_count: usize,
+        dirty: bool,
+    },
     None,
     Help(crate::cli::tui::help::HelpState),
     Confirm(ConfirmOverlay),
@@ -4946,6 +4955,7 @@ impl Overlay {
                 | Overlay::CommonSnippetPicker { .. }
                 | Overlay::ProviderTestMenu { .. }
                 | Overlay::FailoverQueueManager { .. }
+                | Overlay::CodexAggregation { .. }
                 | Overlay::ClaudeApiFormatPicker { .. }
                 | Overlay::CodexReasoningLevelsPicker { .. }
                 | Overlay::CodexDefaultReasoningPicker { .. }
@@ -4995,6 +5005,7 @@ impl Overlay {
             | Overlay::CommonSnippetPicker { .. }
             | Overlay::ProviderTestMenu { .. }
             | Overlay::FailoverQueueManager { .. }
+            | Overlay::CodexAggregation { .. }
             | Overlay::ClaudeApiFormatPicker { .. }
             | Overlay::CodexReasoningLevelsPicker { .. }
             | Overlay::CodexDefaultReasoningPicker { .. }

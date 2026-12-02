@@ -891,6 +891,51 @@ fn codex_model_catalog_from_settings(
     )))
 }
 
+pub(crate) fn codex_aggregation_model_entries(
+    settings: &Value,
+    config: &str,
+    profile: CodexCatalogToolProfile,
+    default: Option<&str>,
+) -> Result<Vec<Value>, AppError> {
+    let fallback;
+    let settings = if codex_catalog_model_specs(settings, config).is_empty() {
+        fallback = json!({"modelCatalog": {"models": default.into_iter().map(|model| json!({"model": model})).collect::<Vec<_>>()}});
+        &fallback
+    } else {
+        settings
+    };
+    Ok(
+        codex_model_catalog_from_settings(settings, config, profile)?
+            .and_then(|mut catalog| {
+                catalog
+                    .get_mut("models")
+                    .and_then(|rows| rows.as_array_mut().map(std::mem::take))
+            })
+            .unwrap_or_default(),
+    )
+}
+
+pub(crate) fn codex_official_aggregation_models() -> Vec<Value> {
+    fn models(value: Value) -> Option<Vec<Value>> {
+        let rows = value.get("models")?.as_array()?;
+        (!rows.is_empty()).then(|| rows.clone())
+    }
+    std::fs::read(get_codex_config_dir().join("models_cache.json"))
+        .ok()
+        .and_then(|data| serde_json::from_slice(&data).ok())
+        .and_then(models)
+        .or_else(|| {
+            Command::new("codex")
+                .args(["debug", "models", "--bundled"])
+                .output()
+                .ok()
+                .filter(|output| output.status.success())
+                .and_then(|output| serde_json::from_slice(&output.stdout).ok())
+                .and_then(models)
+        })
+        .unwrap_or_else(|| load_codex_model_template_static().into_iter().collect())
+}
+
 fn set_codex_model_catalog_json_field(
     config_text: &str,
     catalog_path: Option<&Path>,

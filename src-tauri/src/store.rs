@@ -108,9 +108,15 @@ impl AppState {
         Self::from_parts(db, config)
     }
 
-    fn try_new_with_startup_recovery_without_codex_migration() -> Result<Self, AppError> {
+    /// Recover live routes without migrating Codex rollout/session history.
+    /// Used by commands that promise not to rewrite conversation logs.
+    pub fn try_new_with_startup_recovery_without_codex_migration() -> Result<Self, AppError> {
         let state = Self::try_new()?;
 
+        state
+            .proxy_service
+            .recover_codex_aggregation_on_startup()
+            .map_err(AppError::Config)?;
         state.import_live_provider_configs_on_startup()?;
 
         state.initialize_common_config_snippets();

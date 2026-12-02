@@ -113,9 +113,17 @@ pub(crate) mod providers {
         LaunchTemp,
         Failover,
         SetDefault,
+        Aggregation,
     }
 
     pub(crate) const BINDINGS: &[Binding<Intent>] = &[
+        Binding {
+            display: "g",
+            keys: &[KeyCode::Char('g')],
+            intent: Intent::Aggregation,
+            label: |_, _| crate::t!("aggregation", "聚合"),
+            shown: |app, _| cfg!(unix) && app.app_type == AppType::Codex,
+        },
         Binding {
             display: "Enter",
             keys: &[KeyCode::Enter],

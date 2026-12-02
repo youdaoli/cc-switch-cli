@@ -566,27 +566,170 @@ async fn handle_passthrough_request(
     app_type: AppType,
     endpoint: String,
 ) -> Response {
+    if matches!(app_type, AppType::Codex) {
+        match crate::services::codex_aggregation::has_session(&state.db) {
+            Ok(true) => {
+                return proxy_error_response(ProxyError::InvalidRequest(
+                    "Codex aggregation is active; reload the Codex client configuration".into(),
+                ))
+            }
+            Err(error) => {
+                return proxy_error_response(ProxyError::DatabaseError(error.to_string()))
+            }
+            Ok(false) => {}
+        }
+    }
+    forward_passthrough_request(state, headers, body, app_type, endpoint, None).await
+}
+
+pub async fn handle_aggregation_responses(
+    State(state): State<ProxyServerState>,
+    axum::extract::Path(token): axum::extract::Path<String>,
+    mut headers: HeaderMap,
+    body_bytes: Bytes,
+) -> Response {
+    if !aggregation_loopback(&state).await {
+        return proxy_error_response(ProxyError::InvalidRequest(
+            "Codex aggregation requires a loopback listener".into(),
+        ));
+    }
+    let result = (|| {
+        let body_bytes = decode_codex_request_body(&mut headers, body_bytes)?;
+        let mut body = serde_json::from_slice::<Value>(&body_bytes)
+            .map_err(|_| ProxyError::InvalidRequest("Invalid Codex Responses JSON".into()))?;
+        let model = body.get("model").and_then(Value::as_str).ok_or_else(|| {
+            ProxyError::InvalidRequest("A published Codex aggregation model ID is required".into())
+        })?;
+        let (route, provider, directory) =
+            crate::services::codex_aggregation::route(&state.db, &token, model)
+                .map_err(|error| ProxyError::ConfigError(error.to_string()))?
+                .ok_or_else(|| {
+                    ProxyError::InvalidRequest(
+                        "Unknown or removed Codex aggregation model; reload the model list".into(),
+                    )
+                })?;
+        let native_auth = if route.official {
+            Some(
+                crate::services::codex_aggregation::native_auth(&directory)
+                    .map_err(|error| ProxyError::AuthError(error.to_string()))?,
+            )
+        } else {
+            None
+        };
+        let scope = super::codex_aggregation::ReasoningScope::new(
+            &token,
+            model,
+            &route.fingerprint,
+            native_auth.as_ref().map(|(_, account)| account.as_str()),
+            &headers,
+        );
+        super::codex_aggregation::portable_body(&mut body, &route.model, scope.as_ref())?;
+        let turn_scope = scope.as_ref().and_then(|s| s.turn(&headers));
+        let upstream_headers = super::codex_aggregation::upstream_headers(
+            &headers,
+            native_auth.as_ref(),
+            turn_scope.as_ref(),
+        )?;
+        Ok::<_, ProxyError>((
+            body,
+            route.official,
+            provider,
+            scope,
+            turn_scope,
+            upstream_headers,
+        ))
+    })();
+    match result {
+        Ok((body, official, provider, scope, turn_scope, upstream_headers)) => {
+            let mut response = forward_passthrough_request(
+                state,
+                upstream_headers,
+                body,
+                AppType::Codex,
+                "/responses".into(),
+                Some((official, provider)),
+            )
+            .await;
+            super::codex_aggregation::protect_turn_state(
+                &mut response,
+                turn_scope.as_ref().filter(|_| official),
+            );
+            match scope {
+                Some(scope) => scope.wrap_response(response).await,
+                None => response,
+            }
+        }
+        Err(error) => proxy_error_response(error),
+    }
+}
+
+async fn aggregation_loopback(state: &ProxyServerState) -> bool {
+    state
+        .config
+        .read()
+        .await
+        .listen_address
+        .parse::<std::net::IpAddr>()
+        .is_ok_and(|ip| ip.is_loopback())
+}
+
+pub async fn handle_aggregation_models(
+    State(state): State<ProxyServerState>,
+    axum::extract::Path(token): axum::extract::Path<String>,
+) -> Result<Json<Value>, ProxyError> {
+    if !aggregation_loopback(&state).await {
+        return Err(ProxyError::InvalidRequest(
+            "Codex aggregation requires a loopback listener".into(),
+        ));
+    }
+    crate::services::codex_aggregation::read_catalog(&state.db, &token)
+        .map_err(|error| ProxyError::ConfigError(error.to_string()))?
+        .map(Json)
+        .ok_or_else(|| ProxyError::InvalidRequest("Codex aggregation catalog is not active".into()))
+}
+
+async fn forward_passthrough_request(
+    state: ProxyServerState,
+    headers: HeaderMap,
+    body: Value,
+    app_type: AppType,
+    endpoint: String,
+    aggregation: Option<(bool, Provider)>,
+) -> Response {
+    let official = aggregation.as_ref().map(|(official, _)| *official);
+    let history = if aggregation.is_some() {
+        Default::default()
+    } else {
+        state.codex_chat_history.clone()
+    };
     state
         .record_estimated_input_tokens(estimate_tokens_from_value(&body))
         .await;
-    let context = match HandlerContext::load(&state, app_type, &headers, &body).await {
-        Ok(context) => context,
-        Err(error) => {
-            state.record_request_error(&error).await;
-            return proxy_error_response(error);
-        }
-    };
+    let context =
+        match HandlerContext::load_with_provider(&state, app_type, &headers, &body, aggregation)
+            .await
+        {
+            Ok(context) => context,
+            Err(error) => {
+                state.record_request_error(&error).await;
+                return proxy_error_response(error);
+            }
+        };
 
     let forwarder = match RequestForwarder::new(context.provider_router.clone()) {
         Ok(forwarder) => forwarder
             .with_optimizer_config(context.optimizer_config.clone())
             .with_copilot_optimizer_config(context.copilot_optimizer_config.clone())
             .with_session(context.session_id.clone(), context.session_client_provided)
-            .with_codex_chat_history(context.state.codex_chat_history.clone()),
+            .with_codex_chat_history(history.clone()),
         Err(error) => {
             context.state.record_request_error(&error).await;
             return proxy_error_response(error);
         }
+    };
+    let forwarder = match official {
+        Some(official) => forwarder.with_codex_aggregation(official),
+        None => forwarder,
     };
     forwarder.prewarm_provider_clients(&context.app_type, context.providers());
 
@@ -652,16 +795,17 @@ async fn handle_passthrough_request(
 
         let response = forward_result.response;
         let status = response.status();
-        let converts_codex_chat = super::providers::should_convert_codex_responses_to_chat(
-            &forward_result.provider,
-            &endpoint,
-        );
-        let converts_codex_anthropic =
-            super::providers::should_convert_codex_responses_to_anthropic(
+        let converts_codex_chat = official != Some(true)
+            && super::providers::should_convert_codex_responses_to_chat(
                 &forward_result.provider,
                 &endpoint,
             );
-        let success_sync = status.is_success().then(|| SuccessSyncInfo {
+        let converts_codex_anthropic = official != Some(true)
+            && super::providers::should_convert_codex_responses_to_anthropic(
+                &forward_result.provider,
+                &endpoint,
+            );
+        let success_sync = (official.is_none() && status.is_success()).then(|| SuccessSyncInfo {
             app_type: context.app_type.clone(),
             provider: forward_result.provider.clone(),
             current_provider_id_at_start: context.current_provider_id_at_start.clone(),
@@ -695,7 +839,7 @@ async fn handle_passthrough_request(
                     response,
                     remaining_timeout(first_byte_timeout, request_started_at),
                     context.streaming_idle_timeout(),
-                    context.state.codex_chat_history.clone(),
+                    history.clone(),
                     codex_tool_context.clone().unwrap_or_default(),
                 )
             }
@@ -703,7 +847,7 @@ async fn handle_passthrough_request(
                 build_codex_chat_error_response(
                     response,
                     remaining_timeout(first_byte_timeout, request_started_at),
-                    context.state.codex_chat_history.clone(),
+                    history.clone(),
                 )
                 .await
             }
@@ -729,7 +873,7 @@ async fn handle_passthrough_request(
                     status,
                     &response.headers,
                     response.body,
-                    context.state.codex_chat_history.clone(),
+                    history.clone(),
                     codex_tool_context.clone().unwrap_or_default(),
                 )
                 .await
@@ -838,15 +982,17 @@ async fn handle_passthrough_request(
     };
 
     let response = forward_result.response;
-    let converts_codex_chat = super::providers::should_convert_codex_responses_to_chat(
-        &forward_result.provider,
-        &endpoint,
-    );
-    let success_sync = response.status.is_success().then(|| SuccessSyncInfo {
-        app_type: context.app_type.clone(),
-        provider: forward_result.provider.clone(),
-        current_provider_id_at_start: context.current_provider_id_at_start.clone(),
-    });
+    let converts_codex_chat = official != Some(true)
+        && super::providers::should_convert_codex_responses_to_chat(
+            &forward_result.provider,
+            &endpoint,
+        );
+    let success_sync =
+        (official.is_none() && response.status.is_success()).then(|| SuccessSyncInfo {
+            app_type: context.app_type.clone(),
+            provider: forward_result.provider.clone(),
+            current_provider_id_at_start: context.current_provider_id_at_start.clone(),
+        });
     let status = response.status;
     let request_log = Some(RequestLogContext::from_handler(
         &context,
@@ -859,7 +1005,7 @@ async fn handle_passthrough_request(
             response.status,
             &response.headers,
             response.body,
-            context.state.codex_chat_history.clone(),
+            history.clone(),
         )
         .await
     } else {
@@ -1071,13 +1217,21 @@ async fn finish_codex_live_aware_response(
     let provider = forward_result.provider;
     let response = forward_result.response;
     let status = response.status();
-    let success_sync = status.is_success().then(|| SuccessSyncInfo {
-        app_type: context.app_type.clone(),
-        provider: provider.clone(),
-        current_provider_id_at_start: context.current_provider_id_at_start.clone(),
-    });
+    let success_sync =
+        (context.aggregation.is_none() && status.is_success()).then(|| SuccessSyncInfo {
+            app_type: context.app_type.clone(),
+            provider: provider.clone(),
+            current_provider_id_at_start: context.current_provider_id_at_start.clone(),
+        });
 
-    if super::providers::should_convert_codex_responses_to_anthropic(&provider, endpoint) {
+    let history = if context.aggregation.is_some() {
+        Default::default()
+    } else {
+        context.state.codex_chat_history.clone()
+    };
+    if context.aggregation != Some(true)
+        && super::providers::should_convert_codex_responses_to_anthropic(&provider, endpoint)
+    {
         let request_log = Some(RequestLogContext::from_handler(
             context,
             provider.clone(),
@@ -1114,7 +1268,9 @@ async fn finish_codex_live_aware_response(
         .await;
     }
 
-    if super::providers::should_convert_codex_responses_to_chat(&provider, endpoint) {
+    if context.aggregation != Some(true)
+        && super::providers::should_convert_codex_responses_to_chat(&provider, endpoint)
+    {
         return match response {
             super::forwarder::StreamingResponse::Live(response)
                 if status.is_success() && is_sse_response(&response) =>
@@ -1129,7 +1285,7 @@ async fn finish_codex_live_aware_response(
                     response,
                     remaining_timeout(streaming_first_byte_timeout, request_started_at),
                     context.streaming_idle_timeout(),
-                    context.state.codex_chat_history.clone(),
+                    history.clone(),
                     tool_context,
                 );
                 ResponseHandler::finish_streaming(
@@ -1153,17 +1309,12 @@ async fn finish_codex_live_aware_response(
                     build_codex_chat_response_with_context(
                         response,
                         timeout,
-                        context.state.codex_chat_history.clone(),
+                        history.clone(),
                         tool_context,
                     )
                     .await
                 } else {
-                    build_codex_chat_error_response(
-                        response,
-                        timeout,
-                        context.state.codex_chat_history.clone(),
-                    )
-                    .await
+                    build_codex_chat_error_response(response, timeout, history.clone()).await
                 };
                 ResponseHandler::finish_buffered(
                     &context.state,
@@ -1185,7 +1336,7 @@ async fn finish_codex_live_aware_response(
                     response.status,
                     &response.headers,
                     response.body,
-                    context.state.codex_chat_history.clone(),
+                    history.clone(),
                     tool_context,
                 )
                 .await;

@@ -1164,3 +1164,214 @@ fn notify_global_switch_treats_stale_socket_as_no_daemon() {
         "stale socket should be removed by notify_global_switch fallback"
     );
 }
+
+#[test]
+#[serial]
+fn codex_aggregation_routes_exact_aliases_and_restores_original_configuration() {
+    use axum::{extract::State, http::HeaderMap, routing::post, Json, Router};
+    use serde_json::{json, Value};
+
+    let sandbox = TestSandbox::new();
+    let codex_dir = sandbox._root.path().join(".codex");
+    std::fs::create_dir_all(&codex_dir).unwrap();
+    let original = "# Preserve this byte for byte\nmodel = 'existing'\nmodel_catalog_json = 'manual.json'\n[features]\n";
+    let original_auth = r#"{"OPENAI_API_KEY":"original-example-key"}"#;
+    let config_path = codex_dir.join("config.toml");
+    let auth_path = codex_dir.join("auth.json");
+    std::fs::write(&config_path, original).unwrap();
+    std::fs::write(&auth_path, original_auth).unwrap();
+    std::fs::write(codex_dir.join("manual.json"), "{}\n").unwrap();
+    let runtime = tokio::runtime::Runtime::new().unwrap();
+    let (mock, mock_task) = runtime.block_on(async {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        async fn respond(State(source): State<&'static str>, headers: HeaderMap, Json(body): Json<Value>) -> Json<Value> {
+            assert_eq!(headers["authorization"].to_str().unwrap(), format!("Bearer key-{source}"));
+            assert!(!headers.contains_key("chatgpt-account-id"));
+            assert!(!headers.contains_key("cookie"));
+            assert_eq!(body["model"], "vendor/same-model");
+            if source == "b" { assert_eq!(body["input"][0]["content"], "portable checkpoint"); }
+            Json(json!({"id":format!("resp-{source}"),"object":"response","status":"completed","output":[]}))
+        }
+        let app = Router::new()
+            .nest("/a", Router::new().route("/v1/responses", post(respond)).with_state("a"))
+            .nest("/b", Router::new().route("/v1/responses", post(respond)).with_state("b"));
+        let task = tokio::spawn(async move { axum::serve(listener, app).await.unwrap(); });
+        (addr, task)
+    });
+    let state = cc_switch_lib::AppState::try_new().unwrap();
+    for source in ["a", "b"] {
+        let config = format!("model_provider = 'vendor'\nmodel = 'vendor/same-model'\n[model_providers.vendor]\nname = 'Mock'\nbase_url = 'http://{mock}/{source}/v1'\nwire_api = 'responses'\n");
+        let provider = cc_switch_lib::Provider::with_id(
+            source.into(),
+            format!("Provider {source}"),
+            json!({"auth":{"OPENAI_API_KEY":format!("key-{source}")},"config":config}),
+            None,
+        );
+        state.db.save_provider("codex", &provider).unwrap();
+    }
+    state.db.set_current_provider("codex", "a").unwrap();
+    let occupied = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let preferred_port = occupied.local_addr().unwrap().port();
+    state
+        .db
+        .set_app_proxy_preferred_port("codex", preferred_port)
+        .unwrap();
+    let run = |extra: &[&str]| {
+        let mut args = vec!["--app", "codex", "proxy", "aggregation"];
+        args.extend_from_slice(extra);
+        run_cc_switch(&args)
+    };
+    assert_command_success(
+        &run(&["set", "--default", "a", "--member", "b"]),
+        "aggregation set",
+    );
+    assert!(
+        !run(&["enable"]).status.success(),
+        "refuse an ephemeral replacement port"
+    );
+    assert_eq!(std::fs::read_to_string(&config_path).unwrap(), original);
+    assert_eq!(state.db.get_proxy_flags_sync("codex"), (false, false));
+    drop(occupied);
+    // The last rejected worker may still be draining its daemon connection.
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while sandbox.socket().exists() && Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(30));
+    }
+    assert_command_success(&run(&["enable"]), "aggregation enable");
+    let taken_over = std::fs::read_to_string(&config_path).unwrap();
+    let doc: toml_edit::DocumentMut = taken_over.parse().unwrap();
+    assert_eq!(doc["model_provider"].as_str(), Some("custom"));
+    let base = doc["model_providers"]["custom"]["base_url"]
+        .as_str()
+        .unwrap();
+    assert_eq!(
+        doc["model_providers"]["custom"]["requires_openai_auth"].as_bool(),
+        Some(false)
+    );
+    assert_eq!(
+        doc["model_providers"]["custom"]["experimental_bearer_token"].as_str(),
+        Some("CC_SWITCH_LOCAL_ONLY")
+    );
+    let another_home = sandbox._root.path().join("another-codex");
+    std::fs::create_dir(&another_home).unwrap();
+    let wrong_home = std::process::Command::new(TestSandbox::binary())
+        .args(["--app", "codex", "proxy", "aggregation", "disable"])
+        .env("CODEX_HOME", another_home)
+        .output()
+        .unwrap();
+    assert!(!wrong_home.status.success());
+    assert_eq!(std::fs::read_to_string(&config_path).unwrap(), taken_over);
+    let alternate_config = sandbox._root.path().join("alternate-cc-switch");
+    std::fs::create_dir_all(&alternate_config).unwrap();
+    let original_config_override = std::env::var_os("CC_SWITCH_CONFIG_DIR");
+    std::env::set_var("CC_SWITCH_CONFIG_DIR", &alternate_config);
+    let alternate_db = cc_switch_lib::Database::init().unwrap();
+    for source in ["a", "b"] {
+        let config = format!("model_provider = 'vendor'\nmodel = 'vendor/same-model'\n[model_providers.vendor]\nname = 'Mock'\nbase_url = 'http://{mock}/{source}/v1'\nwire_api = 'responses'\n");
+        let provider = cc_switch_lib::Provider::with_id(
+            source.into(),
+            format!("Alternate {source}"),
+            json!({"auth":{"OPENAI_API_KEY":format!("key-{source}")},"config":config}),
+            None,
+        );
+        alternate_db.save_provider("codex", &provider).unwrap();
+    }
+    drop(alternate_db);
+    let alternate_set = std::process::Command::new(TestSandbox::binary())
+        .args([
+            "--app",
+            "codex",
+            "proxy",
+            "aggregation",
+            "set",
+            "--default",
+            "a",
+            "--member",
+            "b",
+        ])
+        .env("CC_SWITCH_CONFIG_DIR", &alternate_config)
+        .output()
+        .unwrap();
+    assert!(
+        alternate_set.status.success(),
+        "configure alternate database: {}",
+        String::from_utf8_lossy(&alternate_set.stderr)
+    );
+    let alternate_enable = std::process::Command::new(TestSandbox::binary())
+        .args(["--app", "codex", "proxy", "aggregation", "enable"])
+        .env("CC_SWITCH_CONFIG_DIR", &alternate_config)
+        .output()
+        .unwrap();
+    assert!(
+        !alternate_enable.status.success(),
+        "running daemon must reject a different config identity"
+    );
+    assert_eq!(std::fs::read_to_string(&config_path).unwrap(), taken_over);
+    if let Some(original) = original_config_override {
+        std::env::set_var("CC_SWITCH_CONFIG_DIR", original);
+    } else {
+        std::env::remove_var("CC_SWITCH_CONFIG_DIR");
+    }
+    let show = run(&["show"]);
+    assert_command_success(&show, "aggregation show");
+    let display = String::from_utf8(show.stdout).unwrap();
+    assert!(display.contains("Provider a") && display.contains("Provider b"));
+    let failed = run(&["set", "--default", "a", "--member", "missing"]);
+    assert!(!failed.status.success());
+    assert_eq!(std::fs::read_to_string(&config_path).unwrap(), taken_over);
+    assert!(!run_cc_switch(&["--app", "codex", "proxy", "enable"])
+        .status
+        .success());
+    runtime.block_on(async {
+        let client = reqwest::Client::builder().no_proxy().timeout(Duration::from_secs(5)).build().unwrap();
+        let catalog: Value = client.get(format!("{base}/models")).send().await.unwrap().error_for_status().unwrap().json().await.unwrap();
+        let models = catalog["models"].as_array().unwrap();
+        assert_eq!(models.len(), 2);
+        assert_ne!(models[0]["slug"], models[1]["slug"]);
+        for (row, expected) in models.iter().zip(["a", "b"]) {
+            let response = client.post(format!("{base}/responses"))
+                .header("authorization", "Bearer must-not-forward")
+                .header("chatgpt-account-id", "must-not-forward")
+                .header("cookie", "must-not-forward")
+                .json(&json!({"model":row["slug"], "input":[{"type":"message","role":"user","content":"portable checkpoint"}]}))
+                .send().await.unwrap().error_for_status().unwrap().json::<Value>().await.unwrap();
+            assert_eq!(response["id"], format!("resp-{expected}"));
+        }
+        let status = client.post(format!("{base}/responses")).json(&json!({"model":"vendor/same-model"})).send().await.unwrap().status();
+        assert!(status.is_client_error());
+    });
+    assert_eq!(
+        state.db.get_current_provider("codex").unwrap().as_deref(),
+        Some("a")
+    );
+    let old_catalog = doc["model_catalog_json"].as_str().unwrap();
+    let externally_edited = format!("model_context_window = 98765\n{taken_over}\n[mcp_servers.external]\ncommand = 'test-fixture'\n");
+    std::fs::write(&config_path, externally_edited).unwrap();
+    assert_command_success(
+        &run(&["set", "--default", "b", "--member", "a"]),
+        "update aggregation after caller edited live config",
+    );
+    assert!(
+        std::path::Path::new(old_catalog).is_file(),
+        "readers must still be able to open the previous catalog generation"
+    );
+    assert_command_success(&run(&["disable"]), "aggregation disable");
+    let restored = std::fs::read_to_string(&config_path).unwrap();
+    let restored: toml_edit::DocumentMut = restored.parse().unwrap();
+    assert_eq!(restored["model"].as_str(), Some("existing"));
+    assert_eq!(restored["model_catalog_json"].as_str(), Some("manual.json"));
+    assert_eq!(restored["model_context_window"].as_integer(), Some(98765));
+    assert_eq!(
+        restored["mcp_servers"]["external"]["command"].as_str(),
+        Some("test-fixture")
+    );
+    assert!(restored.get("model_provider").is_none());
+    assert!(!Path::new(old_catalog).exists());
+    assert_eq!(std::fs::read_to_string(&auth_path).unwrap(), original_auth);
+    assert_eq!(
+        std::fs::read_to_string(codex_dir.join("manual.json")).unwrap(),
+        "{}\n"
+    );
+    mock_task.abort();
+}

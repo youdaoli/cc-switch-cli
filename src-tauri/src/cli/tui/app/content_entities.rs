@@ -256,6 +256,13 @@ impl App {
         }
 
         match intent {
+            Intent::Aggregation => {
+                if cfg!(unix) && self.app_type == AppType::Codex {
+                    Action::CodexAggregationOpen
+                } else {
+                    Action::None
+                }
+            }
             Intent::Primary => {
                 if data.providers.rows.is_empty() {
                     return Action::ProviderImportLiveConfig;

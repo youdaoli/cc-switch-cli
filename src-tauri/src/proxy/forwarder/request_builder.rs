@@ -133,6 +133,23 @@ impl RequestForwarder {
         headers: &HeaderMap,
         options: ForwardOptions,
     ) -> Result<reqwest::RequestBuilder, ProxyError> {
+        if self.codex_aggregation_official == Some(true) {
+            return super::super::codex_aggregation::official_request(endpoint, body, headers);
+        }
+        let strict_client = if self.codex_aggregation_official == Some(false) {
+            Some(
+                http_client::aggregation_member_client(
+                    provider
+                        .meta
+                        .as_ref()
+                        .and_then(|meta| meta.proxy_config.as_ref()),
+                )
+                .map_err(ProxyError::ConfigError)?,
+            )
+        } else {
+            None
+        };
+        let client = strict_client.as_ref().unwrap_or(client);
         let adapter = get_adapter(app_type).ok_or_else(|| {
             ProxyError::ConfigError(format!(
                 "{} does not support proxy routing",
@@ -145,7 +162,11 @@ impl RequestForwarder {
         let is_full_url = provider_uses_full_url(provider);
         let is_copilot = is_claude_request
             && (provider.is_github_copilot() || base_url.contains("githubcopilot.com"));
-        let (mut mapped_body, _, _) = apply_model_mapping(body.clone(), provider);
+        let (mut mapped_body, _, _) = if self.codex_aggregation_official.is_some() {
+            (body.clone(), None, None)
+        } else {
+            apply_model_mapping(body.clone(), provider)
+        };
         let codex_responses_to_chat = should_convert_codex_responses_to_chat(provider, endpoint)
             && matches!(app_type, AppType::Codex);
         let codex_responses_to_anthropic =
@@ -171,7 +192,7 @@ impl RequestForwarder {
                 );
             self.apply_copilot_live_model_resolution(provider, &mut mapped_body)
                 .await;
-        } else if !codex_responses_to_anthropic {
+        } else if !codex_responses_to_anthropic && self.codex_aggregation_official.is_none() {
             mapped_body = strip_one_m_suffix_for_upstream_from_body(mapped_body);
         }
 
@@ -295,7 +316,9 @@ impl RequestForwarder {
                     );
                 }
             }
-            apply_codex_chat_upstream_model(provider, &mut mapped_body);
+            if self.codex_aggregation_official.is_none() {
+                apply_codex_chat_upstream_model(provider, &mut mapped_body);
+            }
             let reasoning_config = resolve_codex_chat_reasoning_config(provider, &mapped_body);
             let mut chat_body = transform_codex_chat::responses_to_chat_completions_with_reasoning(
                 mapped_body,
@@ -310,7 +333,9 @@ impl RequestForwarder {
             );
             chat_body
         } else if codex_responses_to_anthropic {
-            apply_codex_upstream_model(provider, &mut mapped_body);
+            if self.codex_aggregation_official.is_none() {
+                apply_codex_upstream_model(provider, &mut mapped_body);
+            }
             if let Some(max_out) = provider
                 .meta
                 .as_ref()
@@ -357,7 +382,7 @@ impl RequestForwarder {
             mapped_body
         };
         let mut filtered_body = prepare_upstream_request_body(request_body);
-        if !is_copilot {
+        if !is_copilot && self.codex_aggregation_official.is_none() {
             if let Some(overrides) = provider
                 .meta
                 .as_ref()

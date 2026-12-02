@@ -53,6 +53,7 @@ enum HelpTarget {
     PiSystemPrompts,
     PiPromptTemplates,
     FailoverQueue,
+    CodexAggregation,
     PreferredEditor,
     SkillStorageLocation,
     SkillSyncMethod,
@@ -134,6 +135,7 @@ fn current_help_target(app: &App) -> HelpTarget {
                 provider_field_overlay_target(app, ProviderAddField::CodexOAuthAccount)
             }
             Overlay::FailoverQueueManager { .. } => HelpTarget::FailoverQueue,
+            Overlay::CodexAggregation { .. } => HelpTarget::CodexAggregation,
             Overlay::SessionProjectPicker(_) => HelpTarget::Sessions,
             Overlay::McpKeyValuePicker { kind, .. } => HelpTarget::McpField {
                 field: match kind {
@@ -359,6 +361,13 @@ fn help_for_target(target: HelpTarget, app: &App, data: &UiData) -> HelpContent 
             help_lines(
                 "这里管理 Pi agent 目录 prompts/*.md 中的原生斜杠命令模板；文件名就是 /template 名称。a 新建，Enter 查看，e 编辑，r 重命名，d 删除。\n模板名只能使用安全的单个文件名，不能包含路径分隔符或路径穿越。保存和重命名会校验打开时的文件版本；检测到外部修改时会报冲突。",
                 "This page manages Pi's native slash-command templates under prompts/*.md; the filename is the /template name. Press a to create, Enter to view, e to edit, r to rename, and d to delete.\nTemplate names must be safe single filenames without path separators or traversal. Save and rename check the revision captured on open and report a conflict when an external edit is detected.",
+            ),
+        ),
+        HelpTarget::CodexAggregation => HelpContent::new(
+            crate::t!("Codex Aggregation", "Codex 聚合"),
+            help_lines(
+                "按 d 将选中项设为默认供应商，空格加入或移除其他成员，Enter 保存，a 启用或关闭。OpenAI Official 只能作为默认供应商，使用 Codex 自己的登录。普通 Codex 代理须先关闭；聚合不做故障转移。\n保存生效中的名单或启停后，请重新打开 VS Code 窗口。同一对话换源会把消息、工具记录和可移植摘要交给新选中的供应商；旧的不透明摘要无法跨源恢复。",
+                "Press d to set the focused provider as default, Space to add or remove members, Enter to save, and a to enable or disable. OpenAI Official can only be the default, and uses Codex's own sign-in. Stop ordinary Codex routing before enabling aggregation; aggregation does not fail over.\nReopen your VS Code window after changing an active list or toggling aggregation. Switching sources sends messages, tool history, and the portable summary to the selected provider; older opaque summaries cannot be recovered across sources.",
             ),
         ),
         HelpTarget::FailoverQueue => HelpContent::new(

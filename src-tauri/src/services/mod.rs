@@ -1,5 +1,6 @@
 pub mod auth;
 pub mod balance;
+pub(crate) mod codex_aggregation;
 pub mod codex_history;
 pub mod codex_oauth;
 pub mod codex_oauth_models;

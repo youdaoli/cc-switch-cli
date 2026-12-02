@@ -586,6 +586,104 @@ impl ProxyService {
         Ok(())
     }
 
+    pub(crate) async fn set_codex_aggregation(
+        &self,
+        selection: super::codex_aggregation::Selection,
+    ) -> Result<(), String> {
+        {
+            let _guard = super::state_coordination::acquire_restore_mutation_guard().await?;
+            if !super::codex_aggregation::has_session(&self.db).map_err(|err| err.to_string())? {
+                return super::codex_aggregation::set_inactive(&self.db, selection)
+                    .map_err(|err| err.to_string());
+            }
+        }
+        #[cfg(unix)]
+        {
+            self.codex_aggregation_ipc(
+                crate::daemon::ipc::protocol::Request::SetCodexAggregation {
+                    default: selection.default,
+                    members: selection.members,
+                    codex_home: super::codex_aggregation::codex_directory()
+                        .map_err(|e| e.to_string())?,
+                    config_identity: super::codex_aggregation::config_identity(&self.db),
+                },
+                false,
+            )
+            .await
+        }
+        #[cfg(not(unix))]
+        {
+            Err("Codex aggregation requires a Unix daemon".into())
+        }
+    }
+
+    pub(crate) async fn set_codex_aggregation_enabled(&self, enabled: bool) -> Result<(), String> {
+        #[cfg(unix)]
+        {
+            if !enabled
+                && !super::codex_aggregation::has_session(&self.db)
+                    .map_err(|err| err.to_string())?
+                && !crate::daemon::paths::socket_path().exists()
+            {
+                return Ok(());
+            }
+            use crate::daemon::ipc::protocol::Request;
+            if enabled {
+                super::codex_aggregation::saved(&self.db).map_err(|err| err.to_string())?;
+            }
+            let codex_home =
+                super::codex_aggregation::codex_directory().map_err(|e| e.to_string())?;
+            let config_identity = super::codex_aggregation::config_identity(&self.db);
+            self.codex_aggregation_ipc(
+                if enabled {
+                    Request::EnableCodexAggregation {
+                        codex_home,
+                        config_identity,
+                    }
+                } else {
+                    Request::DisableCodexAggregation {
+                        codex_home,
+                        config_identity,
+                    }
+                },
+                enabled,
+            )
+            .await
+        }
+        #[cfg(not(unix))]
+        {
+            let _ = enabled;
+            Err("Codex aggregation requires a Unix daemon".into())
+        }
+    }
+
+    #[cfg(unix)]
+    async fn codex_aggregation_ipc(
+        &self,
+        request: crate::daemon::ipc::protocol::Request,
+        spawn: bool,
+    ) -> Result<(), String> {
+        use crate::daemon::ipc::{client, protocol::Response};
+        tokio::task::spawn_blocking(move || {
+            let socket = crate::daemon::paths::socket_path();
+            let mut stream = if spawn {
+                client::connect_or_spawn(&socket, || {
+                    Self::resolve_managed_proxy_executable().map_err(client::ClientError::NoDaemon)
+                })
+            } else {
+                client::connect(&socket)
+            }
+            .map_err(|err| err.to_string())?;
+            match client::exchange(&mut stream, &request).map_err(|err| err.to_string())? {
+                Response::Ok => Ok(()),
+                Response::Error { message } => Err(message),
+                _ => Err("Unexpected response from Codex aggregation daemon operation".into()),
+            }
+        })
+        .await
+        .map_err(|err| err.to_string())?
+    }
+
     pub async fn set_managed_session_for_app(
         &self,
         app_type: &str,
@@ -731,9 +829,64 @@ impl ProxyService {
         Ok(())
     }
 
+    pub(crate) fn recover_codex_aggregation_on_startup(&self) -> Result<(), String> {
+        if !super::codex_aggregation::has_session(&self.db).map_err(|err| err.to_string())? {
+            return Ok(());
+        }
+        self.run_in_blocking_runtime(|service| async move {
+            let _guard = super::state_coordination::acquire_restore_mutation_guard().await?;
+            service.recover_codex_aggregation_unlocked().await
+        })
+    }
+
+    async fn recover_codex_aggregation_unlocked(&self) -> Result<(), String> {
+        if !super::codex_aggregation::is_session_for_current_home(&self.db)
+            .map_err(|err| err.to_string())?
+        {
+            return Ok(());
+        }
+        // During a supervised restart there can temporarily be no registered worker.
+        if self.has_managed_worker_for_app(&AppType::Codex).await
+            || Self::daemon_supervises_codex_aggregation().await
+        {
+            super::codex_aggregation::recover_running(&self.db).map_err(|err| err.to_string())?;
+        } else {
+            super::codex_aggregation::restore(&self.db).map_err(|err| err.to_string())?;
+        }
+        Ok(())
+    }
+
+    async fn daemon_supervises_codex_aggregation() -> bool {
+        #[cfg(unix)]
+        {
+            use crate::daemon::ipc::{
+                client,
+                protocol::{Request, Response},
+            };
+            tokio::task::spawn_blocking(|| {
+                matches!(
+                    client::round_trip(&crate::daemon::paths::socket_path(), &Request::Status),
+                    Ok(Response::Status { takeovers, .. }) if takeovers.codex
+                )
+            })
+            .await
+            .unwrap_or(false)
+        }
+        #[cfg(not(unix))]
+        {
+            false
+        }
+    }
+
     pub async fn recover_takeovers_on_startup(&self) -> Result<(), String> {
         let _guard = crate::services::state_coordination::acquire_restore_mutation_guard().await?;
         for app_type in [AppType::Claude, AppType::Codex, AppType::Gemini] {
+            if app_type == AppType::Codex
+                && super::codex_aggregation::has_session(&self.db).map_err(|err| err.to_string())?
+            {
+                self.recover_codex_aggregation_unlocked().await?;
+                continue;
+            }
             if self.has_managed_worker_for_app(&app_type).await {
                 self.reconcile_takeover_for_live_managed_worker(&app_type)
                     .await?;
@@ -1705,6 +1858,11 @@ impl ProxyService {
 
     async fn ensure_proxy_routing_active_for_app(&self, app_type: &str) -> Result<(), String> {
         let app_type = Self::takeover_app_from_str(app_type)?;
+        if app_type == AppType::Codex
+            && super::codex_aggregation::has_session(&self.db).map_err(|err| err.to_string())?
+        {
+            return Err("Automatic failover is not available in Codex aggregation".into());
+        }
         let has_managed_worker = self.has_managed_worker_for_app(&app_type).await;
         if !has_managed_worker {
             return Err(
@@ -1960,10 +2118,13 @@ impl ProxyService {
                 .read_claude_live()
                 .ok()
                 .is_some_and(|live| Self::is_claude_live_taken_over(&live)),
-            AppType::Codex => self
-                .read_codex_live()
-                .ok()
-                .is_some_and(|live| Self::is_codex_live_taken_over(&live)),
+            AppType::Codex => {
+                super::codex_aggregation::is_session_for_current_home(&self.db).unwrap_or(false)
+                    || self
+                        .read_codex_live()
+                        .ok()
+                        .is_some_and(|live| Self::is_codex_live_taken_over(&live))
+            }
             AppType::Gemini => self
                 .read_gemini_live()
                 .ok()
@@ -2438,6 +2599,10 @@ impl ProxyService {
         let _guard = self.switch_locks.lock_for_app(app_type).await;
 
         let app_type_enum = Self::takeover_app_from_str(app_type)?;
+        if app_type_enum == AppType::Codex {
+            super::codex_aggregation::guard_provider(&self.db, None)
+                .map_err(|err| err.to_string())?;
+        }
         let provider = self
             .db
             .get_provider_by_id(provider_id, app_type)
@@ -2548,6 +2713,7 @@ impl ProxyService {
         &self,
         provider: &Provider,
     ) -> Result<(), String> {
+        super::codex_aggregation::guard_provider(&self.db, None).map_err(|err| err.to_string())?;
         let existing_live = self.read_codex_live().ok();
         let mut effective_settings =
             self.build_live_snapshot_from_provider(&AppType::Codex, provider)?;
@@ -2590,6 +2756,11 @@ impl ProxyService {
         app_type: &AppType,
         fallback_provider_id: Option<&str>,
     ) -> Result<(), String> {
+        if app_type == &AppType::Codex
+            && super::codex_aggregation::has_session(&self.db).map_err(|err| err.to_string())?
+        {
+            return Err("Disable Codex aggregation before enabling ordinary proxy routing".into());
+        }
         let app_key = app_type.as_str();
         let app_proxy = self
             .db
@@ -2825,6 +2996,11 @@ impl ProxyService {
         stop_server_when_last: bool,
     ) -> Result<(), String> {
         let _switch_guard = self.switch_locks.lock_for_app(app_type.as_str()).await;
+        if app_type == &AppType::Codex
+            && super::codex_aggregation::restore(&self.db).map_err(|err| err.to_string())?
+        {
+            return Ok(());
+        }
         let app_key = app_type.as_str();
         let app_proxy = self
             .db

@@ -35,6 +35,10 @@ pub enum ProxyCommand {
         listen_port: Option<u16>,
     },
 
+    /// Manage Codex model aggregation across providers
+    #[command(subcommand)]
+    Aggregation(AggregationCommand),
+
     /// Start the local proxy in the foreground for debugging
     Serve {
         /// Override listen address for this run only
@@ -51,10 +55,116 @@ pub enum ProxyCommand {
     },
 }
 
+#[derive(Subcommand, Debug, Clone)]
+pub enum AggregationCommand {
+    /// Show the configured provider IDs and the published model list
+    Show,
+    /// Replace the default and the complete list of additional providers
+    Set {
+        #[arg(long)]
+        default: String,
+        #[arg(long = "member", required = true)]
+        members: Vec<String>,
+    },
+    /// Start aggregation. Switching sources shares portable conversation context.
+    Enable,
+    /// Restore the Codex configuration used before aggregation
+    Disable,
+}
+
+pub(crate) fn aggregation_reload_notice() -> &'static str {
+    crate::t!(
+        "Reopen your VS Code window to reload the Codex model list.",
+        "请重新打开 VS Code 窗口以刷新 Codex 模型列表。"
+    )
+}
+
+pub(crate) fn aggregation_context_notice() -> &'static str {
+    crate::t!("Switching sources in the same Codex conversation sends its portable context to the newly selected provider.", "在同一 Codex 对话中换源会把可移植的上下文发送给新选中的供应商。")
+}
+
+fn execute_aggregation(command: AggregationCommand, app: AppType) -> Result<(), AppError> {
+    use crate::services::codex_aggregation::{view, Selection};
+    if app != AppType::Codex {
+        return Err(AppError::Message(
+            crate::t!(
+                "Aggregation is only available with --app codex",
+                "聚合仅支持 --app codex"
+            )
+            .into(),
+        ));
+    }
+    let state = get_state()?;
+    let runtime = create_runtime()?;
+    match command {
+        AggregationCommand::Show => {
+            let view = view(&state.db)?;
+            let running = runtime
+                .block_on(
+                    state
+                        .proxy_service
+                        .get_status_snapshot_for_app(&AppType::Codex),
+                )
+                .running;
+            println!(
+                "{}",
+                if view.active && running {
+                    crate::t!("Codex aggregation: active", "Codex 聚合：运行中")
+                } else if view.active {
+                    crate::t!(
+                        "Codex aggregation: worker unavailable",
+                        "Codex 聚合：代理进程不可用"
+                    )
+                } else {
+                    crate::t!("Codex aggregation: disabled", "Codex 聚合：已关闭")
+                }
+            );
+            if let Some(selection) = view.saved {
+                println!("{}: {}", crate::t!("Default", "默认"), selection.default);
+                println!(
+                    "{}: {}",
+                    crate::t!("Members", "成员"),
+                    selection.members.join(", ")
+                );
+            }
+            for (id, model) in view.models {
+                println!("{}\t{}", model.display, id);
+            }
+        }
+        AggregationCommand::Set { default, members } => {
+            runtime
+                .block_on(
+                    state
+                        .proxy_service
+                        .set_codex_aggregation(Selection { default, members }),
+                )
+                .map_err(AppError::Message)?;
+            if view(&state.db)?.active {
+                println!("{}", aggregation_reload_notice());
+            }
+        }
+        AggregationCommand::Enable => {
+            println!("{}", aggregation_context_notice());
+            runtime
+                .block_on(state.proxy_service.set_codex_aggregation_enabled(true))
+                .map_err(AppError::Message)?;
+            println!("{}", aggregation_reload_notice());
+        }
+        AggregationCommand::Disable => {
+            runtime
+                .block_on(state.proxy_service.set_codex_aggregation_enabled(false))
+                .map_err(AppError::Message)?;
+            println!("{}", aggregation_reload_notice());
+        }
+    }
+    Ok(())
+}
+
 pub fn execute(cmd: ProxyCommand, app: Option<AppType>) -> Result<(), AppError> {
     let app_type = app.unwrap_or(AppType::Claude);
     match cmd {
         ProxyCommand::Show => show_proxy(),
+        ProxyCommand::Aggregation(command) => execute_aggregation(command, app_type),
         ProxyCommand::Enable => set_proxy_enabled(app_type, true),
         ProxyCommand::Disable => set_proxy_enabled(app_type, false),
         ProxyCommand::Config {

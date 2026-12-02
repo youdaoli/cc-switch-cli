@@ -2526,6 +2526,17 @@ impl ProviderService {
                 state.proxy_service.lock_switch_for_app(app_type.as_str()),
             ))
         };
+        if app_type == AppType::Codex {
+            let current = crate::settings::get_effective_current_provider(&state.db, &app_type)?;
+            super::codex_aggregation::guard_provider(
+                &state.db,
+                if current.as_deref() == Some(&provider.id) {
+                    None
+                } else {
+                    Some(&provider.id)
+                },
+            )?;
+        }
         let mut provider = provider;
         // 归一化 Claude 模型键
         Self::normalize_provider_if_claude(&app_type, &mut provider);
@@ -3152,6 +3163,9 @@ impl ProviderService {
             let guard = state.config.read().map_err(AppError::from)?;
             let mut result = Vec::new();
             for app_type in AppType::all() {
+                if app_type == AppType::Codex && super::codex_aggregation::has_session(&state.db)? {
+                    continue;
+                }
                 if app_type.is_additive_mode() {
                     if let Some(manager) = guard.get_manager(&app_type) {
                         let snippet = guard.common_config_snippets.get(&app_type).cloned();
@@ -3319,6 +3333,9 @@ impl ProviderService {
 
     /// 切换指定应用的供应商
     pub fn switch(state: &AppState, app_type: AppType, provider_id: &str) -> Result<(), AppError> {
+        if app_type == AppType::Codex {
+            super::codex_aggregation::guard_provider(&state.db, None)?;
+        }
         if !app_type.is_additive_mode()
             && crate::mode::operation::settle(&state.db, app_type.as_str())?.is_some()
         {
@@ -3981,6 +3998,9 @@ impl ProviderService {
     }
 
     pub fn delete(state: &AppState, app_type: AppType, provider_id: &str) -> Result<(), AppError> {
+        if app_type == AppType::Codex {
+            super::codex_aggregation::guard_provider(&state.db, Some(provider_id))?;
+        }
         if matches!(app_type, AppType::Pi) {
             return pi::delete(state, provider_id);
         }

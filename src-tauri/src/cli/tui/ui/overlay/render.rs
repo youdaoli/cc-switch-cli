@@ -53,6 +53,13 @@ pub(crate) fn render_overlay(
             provider_id,
             *selected,
         ),
+        Overlay::CodexAggregation { .. } => super::pickers::render_codex_aggregation_overlay(
+            frame,
+            content_area,
+            theme,
+            data,
+            &app.overlay,
+        ),
         Overlay::FailoverQueueManager {
             selected_provider_id,
         } => super::pickers::render_failover_queue_manager_overlay(

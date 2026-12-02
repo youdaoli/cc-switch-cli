@@ -906,6 +906,15 @@ pub(crate) fn handle_action(
             editor::extract_common_snippet_into_editor(&mut ctx, app_type)
         }
         Action::EditorSubmit { submit, content } => editor::submit(&mut ctx, submit, content),
+        Action::CodexAggregationOpen => providers::codex_aggregation(&mut ctx, None, None),
+        Action::CodexAggregationSave { default, members } => providers::codex_aggregation(
+            &mut ctx,
+            Some(crate::services::codex_aggregation::Selection { default, members }),
+            None,
+        ),
+        Action::CodexAggregationEnable(enabled) => {
+            providers::codex_aggregation(&mut ctx, None, Some(enabled))
+        }
         Action::ProviderSwitch { id } => providers::switch(&mut ctx, id),
         Action::ProviderRemoveFromConfig { id } => providers::remove_from_config(&mut ctx, id),
         Action::ProviderSetDefaultModel {

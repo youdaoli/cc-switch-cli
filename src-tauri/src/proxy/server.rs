@@ -356,6 +356,14 @@ impl ProxyServer {
                 "/codex/v1/chat/completions",
                 post(handlers::handle_chat_completions),
             )
+            .route(
+                "/codex-aggregation/:token/responses",
+                post(handlers::handle_aggregation_responses),
+            )
+            .route(
+                "/codex-aggregation/:token/models",
+                get(handlers::handle_aggregation_models),
+            )
             .route("/models", get(handlers::handle_models))
             .route("/v1/models", get(handlers::handle_models))
             .route("/responses", post(handlers::handle_responses))

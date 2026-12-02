@@ -109,7 +109,9 @@ fn command_requires_startup_state(command: &Option<Commands>) -> bool {
 
 fn initialize_startup_state_if_needed(command: &Option<Commands>) -> Result<(), AppError> {
     if command_requires_startup_state(command) {
-        let _state = if command_uses_deferred_codex_migration(command) {
+        let _state = if command_skips_codex_history_migration(command) {
+            cc_switch_lib::AppState::try_new_with_startup_recovery_without_codex_migration()?
+        } else if command_uses_deferred_codex_migration(command) {
             // Mirrors upstream's non-blocking GUI startup for the long-lived TUI.
             cc_switch_lib::AppState::try_new_with_startup_recovery_deferred()?
         } else {
@@ -119,6 +121,15 @@ fn initialize_startup_state_if_needed(command: &Option<Commands>) -> Result<(), 
         };
     }
     Ok(())
+}
+
+fn command_skips_codex_history_migration(command: &Option<Commands>) -> bool {
+    matches!(
+        command,
+        Some(Commands::Proxy(
+            cc_switch_lib::cli::commands::proxy::ProxyCommand::Aggregation(_)
+        ))
+    )
 }
 
 fn command_uses_deferred_codex_migration(command: &Option<Commands>) -> bool {
@@ -135,8 +146,9 @@ fn database_access_required(command: &Option<Commands>) -> bool {
 #[cfg(test)]
 mod tests {
     use super::{
-        command_requires_startup_state, command_uses_deferred_codex_migration,
-        command_uses_own_logger, database_access_required, initialize_startup_state_if_needed,
+        command_requires_startup_state, command_skips_codex_history_migration,
+        command_uses_deferred_codex_migration, command_uses_own_logger, database_access_required,
+        initialize_startup_state_if_needed,
     };
     use cc_switch_lib::cli::Cli;
     use clap::Parser;
@@ -202,6 +214,23 @@ mod tests {
             &explicit_interactive.command
         ));
         assert!(!command_uses_deferred_codex_migration(&provider.command));
+    }
+
+    #[test]
+    fn codex_aggregation_uses_recovery_startup_without_history_migration() {
+        let aggregation = Cli::parse_from([
+            "cc-switch",
+            "--app",
+            "codex",
+            "proxy",
+            "aggregation",
+            "show",
+        ]);
+        let proxy_show = Cli::parse_from(["cc-switch", "proxy", "show"]);
+
+        assert!(command_requires_startup_state(&aggregation.command));
+        assert!(command_skips_codex_history_migration(&aggregation.command));
+        assert!(!command_skips_codex_history_migration(&proxy_show.command));
     }
 
     #[test]

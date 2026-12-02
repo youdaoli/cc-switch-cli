@@ -32,6 +32,7 @@ pub struct RequestForwarder {
     session_id: String,
     session_client_provided: bool,
     codex_chat_history: Option<Arc<CodexChatHistoryStore>>,
+    codex_aggregation_official: Option<bool>,
     gemini_shadow: Option<Arc<GeminiShadowStore>>,
 }
 
@@ -170,8 +171,15 @@ impl RequestForwarder {
             session_id: String::new(),
             session_client_provided: false,
             codex_chat_history: None,
+            codex_aggregation_official: None,
             gemini_shadow: None,
         })
+    }
+
+    pub(super) fn with_codex_aggregation(mut self, official: bool) -> Self {
+        self.codex_aggregation_official = Some(official);
+        self.codex_chat_history = None;
+        self
     }
 
     pub(super) fn prewarm_provider_clients(&self, app_type: &AppType, providers: &[Provider]) {
@@ -771,6 +779,15 @@ impl RequestForwarder {
                     None => Ok(request.send().await),
                 } {
                     Ok(Ok(response)) => {
+                        if self.codex_aggregation_official.is_some()
+                            && response.status().is_redirection()
+                        {
+                            return Err(StreamingRequestError::AfterResponse(
+                                ProxyError::ForwardFailed(
+                                    "Codex aggregation upstream redirected the request".into(),
+                                ),
+                            ));
+                        }
                         if response.status().is_success() {
                             if uses_codex_anthropic_protocol(app_type, provider, endpoint)
                                 && response_is_json(&response)

@@ -16,6 +16,70 @@ use super::super::runtime_systems::{next_model_fetch_request_id, ModelFetchReq, 
 use super::super::text_edit::TextInput;
 use super::RuntimeActionContext;
 
+pub(super) fn codex_aggregation(
+    ctx: &mut RuntimeActionContext<'_>,
+    selection: Option<crate::services::codex_aggregation::Selection>,
+    enable: Option<bool>,
+) -> Result<(), AppError> {
+    let state = load_state()?;
+    let selected = match &ctx.app.overlay {
+        Overlay::CodexAggregation { selected, .. } => *selected,
+        _ => 0,
+    };
+    let changed = selection.is_some() || enable.is_some();
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .map_err(|e| AppError::Message(e.to_string()))?;
+    if let Some(selection) = selection {
+        runtime
+            .block_on(state.proxy_service.set_codex_aggregation(selection))
+            .map_err(AppError::Message)?;
+    }
+    if let Some(enable) = enable {
+        runtime
+            .block_on(state.proxy_service.set_codex_aggregation_enabled(enable))
+            .map_err(AppError::Message)?;
+    }
+    let view = crate::services::codex_aggregation::view(&state.db)?;
+    let (mut default, mut members) = view
+        .saved
+        .map(|selection| (Some(selection.default), selection.members))
+        .unwrap_or_default();
+    let exists = |id: &str| ctx.data.providers.rows.iter().any(|row| row.id == id);
+    let mut missing = default.as_deref().is_some_and(|default| !exists(default));
+    if missing {
+        default = None;
+    }
+    let previous_count = members.len();
+    members.retain(|id| exists(id));
+    missing |= previous_count != members.len();
+    ctx.app.overlay = Overlay::CodexAggregation {
+        selected,
+        default,
+        members,
+        active: view.active,
+        model_count: view.models.len(),
+        dirty: missing,
+    };
+    if missing {
+        ctx.app.push_toast(
+            crate::t!(
+                "Missing providers were removed from this draft; save the updated list",
+                "已从草稿中移除不存在的供应商，请保存更新后的名单"
+            ),
+            ToastKind::Warning,
+        );
+    }
+    if changed && (view.active || enable.is_some()) {
+        ctx.app.push_toast(
+            crate::cli::commands::proxy::aggregation_reload_notice(),
+            ToastKind::Success,
+        );
+    }
+    Ok(())
+}
+
 fn active_proxy_failover_queue_guard_message() -> &'static str {
     crate::t!(
         "At least one provider must remain in the failover queue while proxy failover is active.",

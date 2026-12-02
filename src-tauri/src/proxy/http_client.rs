@@ -170,11 +170,46 @@ pub fn is_proxy_enabled() -> bool {
 }
 
 fn build_client(proxy_url: Option<&str>) -> Result<Client, String> {
+    build_client_with_redirects(proxy_url, true)
+}
+
+pub(super) fn aggregation_member_client(
+    config: Option<&ProviderProxyConfig>,
+) -> Result<Client, String> {
+    static CLIENTS: OnceCell<Mutex<HashMap<Option<String>, Client>>> = OnceCell::new();
+    let proxy = get_current_proxy_url().or_else(|| {
+        config
+            .filter(|config| config.enabled)
+            .and_then(build_proxy_url_from_config)
+    });
+    let clients = CLIENTS.get_or_init(|| Mutex::new(HashMap::new()));
+    let mut clients = clients
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    if let Some(client) = clients.get(&proxy) {
+        return Ok(client.clone());
+    }
+    let client = build_client_with_redirects(proxy.as_deref(), false)?;
+    if clients.len() >= 16 {
+        clients.clear();
+    }
+    clients.insert(proxy, client.clone());
+    Ok(client)
+}
+
+fn build_client_with_redirects(
+    proxy_url: Option<&str>,
+    follow_redirects: bool,
+) -> Result<Client, String> {
     let mut builder = Client::builder()
         .timeout(Duration::from_secs(600))
         .connect_timeout(Duration::from_secs(30))
         .pool_max_idle_per_host(10)
         .tcp_keepalive(Duration::from_secs(60));
+
+    if !follow_redirects {
+        builder = builder.redirect(reqwest::redirect::Policy::none());
+    }
 
     if let Some(url) = proxy_url {
         let parsed = url::Url::parse(url)

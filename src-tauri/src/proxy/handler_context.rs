@@ -25,6 +25,7 @@ pub struct HandlerContext {
     pub optimizer_config: OptimizerConfig,
     pub copilot_optimizer_config: CopilotOptimizerConfig,
     pub request_model: String,
+    pub(super) aggregation: Option<bool>,
     pub session_id: String,
     pub session_client_provided: bool,
     pub current_provider_id_at_start: String,
@@ -37,6 +38,16 @@ impl HandlerContext {
         headers: &HeaderMap,
         body: &Value,
     ) -> Result<Self, ProxyError> {
+        Self::load_with_provider(state, app_type, headers, body, None).await
+    }
+
+    pub(super) async fn load_with_provider(
+        state: &ProxyServerState,
+        app_type: AppType,
+        headers: &HeaderMap,
+        body: &Value,
+        selected: Option<(bool, Provider)>,
+    ) -> Result<Self, ProxyError> {
         let _ = crate::settings::reload_settings();
         let current_provider_id_at_start =
             crate::settings::get_effective_current_provider(&state.db, &app_type)
@@ -47,9 +58,13 @@ impl HandlerContext {
         let start_time = Instant::now();
 
         let provider_router = state.provider_router.clone();
-        let providers = provider_router.select_providers(app_type.as_str()).await?;
+        let aggregation = selected.as_ref().map(|(official, _)| *official);
+        let providers = match selected {
+            Some((_, provider)) => vec![provider],
+            None => provider_router.select_providers(app_type.as_str()).await?,
+        };
 
-        let app_proxy = state
+        let mut app_proxy = state
             .db
             .get_proxy_config_for_app(app_type.as_str())
             .await
@@ -59,6 +74,10 @@ impl HandlerContext {
                     app_type.as_str()
                 ))
             })?;
+        if aggregation.is_some() {
+            app_proxy.auto_failover_enabled = false;
+            app_proxy.max_retries = 0;
+        }
         let rectifier_config = state.db.get_rectifier_config().unwrap_or_default();
         let optimizer_config = state.db.get_optimizer_config().unwrap_or_default();
         let copilot_optimizer_config = state.db.get_copilot_optimizer_config().unwrap_or_default();
@@ -80,6 +99,7 @@ impl HandlerContext {
             optimizer_config,
             copilot_optimizer_config,
             request_model,
+            aggregation,
             session_id: session_result.session_id,
             session_client_provided: session_result.client_provided,
             current_provider_id_at_start,

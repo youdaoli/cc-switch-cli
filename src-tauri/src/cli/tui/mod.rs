@@ -2196,6 +2196,9 @@ fn drain_initial_app_data_messages(
 fn cache_invalidation_for_action(action: &Action) -> CacheInvalidation {
     match action {
         Action::None
+        | Action::CodexAggregationOpen
+        | Action::CodexAggregationSave { .. }
+        | Action::CodexAggregationEnable(_)
         | Action::SwitchRoute(_)
         | Action::Quit
         | Action::SetAppType(_)

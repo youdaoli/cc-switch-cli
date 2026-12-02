@@ -511,6 +511,21 @@ cc-switch proxy serve --takeover claude           # 前台调试模式；存在 
 >
 > `proxy show` 与 `proxy config` 在所有平台均可用。参见 [#294](https://github.com/SaladDay/cc-switch-cli/issues/294)。
 
+### 🔀 Codex 多源聚合
+
+Codex 聚合把多个供应商的模型显示在 VS Code Codex 的同一个选择器里。先用 `cc-switch --app codex provider list` 查供应商 ID，再配置聚合名单：
+
+```bash
+cc-switch --app codex proxy aggregation set --default <默认ID> --member <第三方ID> --member <另一个ID>
+cc-switch --app codex proxy aggregation enable
+cc-switch --app codex proxy aggregation show
+cc-switch --app codex proxy aggregation disable
+```
+
+TUI 中切到 Codex 供应商页，按 `g` 进入聚合。OpenAI Official 只能作为默认源，使用 Codex 已有的文件式 ChatGPT 登录（`auth.json`，暂不支持仅存于系统钥匙串的登录）；也可只选第三方。第三方使用各自的模型配置（没有模型列表时用默认模型）。聚合需要运行在 Codex 扩展所在的 Linux/macOS 主机上，并与普通 Codex 代理互斥，不做故障转移。
+
+聚合复用 Codex 的 `custom` 会话标识，因此聚合会话与普通 `custom` 会话共用历史列表；CC-Switch 通过本地路由状态区分聚合，不改写会话日志。启停或修改运行中的名单后，请重新打开 VS Code 窗口。同一个对话可以在两轮之间换源，但消息、工具调用结果和文字摘要会发送给新选中的供应商；只剩旧供应商密文的会话不能跨源恢复。官方登录和配额仍由 Codex 管理。
+
 ### 🧪 环境与本地工具
 
 检查环境变量冲突，以及 Claude/Codex/Gemini/OpenCode/Hermes/OpenClaw/Pi CLI 是否已经装好。

@@ -510,6 +510,21 @@ Normal CLI/TUI proxy enable/disable actions are routed through the daemon. The d
 >
 > `proxy show` and `proxy config` work on all platforms. See [#294](https://github.com/SaladDay/cc-switch-cli/issues/294).
 
+### 🔀 Codex model aggregation
+
+Aggregation shows models from multiple providers in one VS Code Codex model picker. Use `cc-switch --app codex provider list` to find the provider IDs:
+
+```bash
+cc-switch --app codex proxy aggregation set --default <default-id> --member <provider-id> --member <another-id>
+cc-switch --app codex proxy aggregation enable
+cc-switch --app codex proxy aggregation show
+cc-switch --app codex proxy aggregation disable
+```
+
+In the TUI, press `g` on the Codex providers page. OpenAI Official can only be the default; it uses Codex's existing file-backed ChatGPT sign-in (`auth.json`); keyring-only sign-ins are not supported. A third-party-only list also works. Members use their configured model list or, if it is empty, their configured default model. Run CC-Switch on the Linux or macOS host running the Codex extension. Aggregation is separate from ordinary Codex proxy routing and does not fail over.
+
+Aggregation reuses Codex's `custom` session identity so aggregation and ordinary `custom` conversations share the history list; CC-Switch distinguishes aggregation through its local route state without rewriting session logs. Reopen the VS Code window after enabling, disabling, or editing an active list. You can switch providers between turns in the same conversation. Portable history, tool results, and text summaries are sent to the newly selected provider. Older opaque checkpoints cannot be transferred. Codex still controls the official sign-in and quota.
+
 ### 🧪 Environment & Local Tools
 
 Inspect environment conflicts and whether required local CLIs are installed.

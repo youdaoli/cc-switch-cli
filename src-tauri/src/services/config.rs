@@ -255,6 +255,13 @@ impl ConfigService {
             // Backup and import form one Skills mutation: no local Skills change may
             // fall into the gap and then be absent from both the database and backup.
             let backup_id = {
+                let _mutation_guard = futures::executor::block_on(
+                    crate::services::state_coordination::acquire_restore_mutation_guard(),
+                )
+                .map_err(AppError::Message)?;
+                if crate::services::codex_aggregation::has_session(&state.db)? {
+                    return Err(AppError::Message(crate::t!("Disable Codex aggregation before importing or restoring a configuration", "请先关闭 Codex 聚合，再导入或恢复配置").into()));
+                }
                 let _skill_state_guard = crate::services::skill::skill_state_write_guard();
                 let backup_id = Self::create_backup(&db_path, None)?;
                 // Import SQL into DB (also performs an internal binary snapshot backup).

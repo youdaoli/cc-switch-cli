@@ -116,6 +116,7 @@ impl App {
                         Action::None
                     }
                     ConfirmAction::Quit => Action::Quit,
+                    ConfirmAction::CodexAggregationEnable => Action::CodexAggregationEnable(true),
                     ConfirmAction::ProviderDelete { id } => {
                         Action::ProviderDelete { id: id.clone() }
                     }

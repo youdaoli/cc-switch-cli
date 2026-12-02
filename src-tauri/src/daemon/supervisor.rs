@@ -19,7 +19,7 @@ use tokio::sync::{oneshot, Mutex, Notify};
 
 use crate::app_config::AppType;
 use crate::database::Database;
-use crate::services::ProxyService;
+use crate::services::{codex_aggregation, state_coordination, ProxyService};
 
 use super::ipc::protocol::{
     Request, Response, TakeoverFlags, WorkerRuntimeStatus, WorkerState, WorkerTargetState,
@@ -123,8 +123,45 @@ impl Supervisor {
     }
 
     pub async fn recover_on_startup(&self) -> Result<(), String> {
+        let had_aggregation =
+            codex_aggregation::has_session(&self.db).map_err(|e| e.to_string())?;
         self.adopt_persisted_workers_on_startup().await?;
-        self.proxy.recover_takeovers_on_startup().await
+        if had_aggregation {
+            let info = self
+                .inner
+                .lock()
+                .await
+                .workers
+                .get(&AppType::Codex)
+                .cloned();
+            if let Some(info) = info {
+                if !codex_aggregation::endpoint_matches(&self.db, &info.address, info.port)
+                    .map_err(|e| e.to_string())?
+                {
+                    let _ = self.handle_drop_takeover("codex", true).await;
+                }
+            }
+        }
+        self.proxy.recover_takeovers_on_startup().await?;
+        if had_aggregation
+            && !codex_aggregation::has_session(&self.db).map_err(|e| e.to_string())?
+        {
+            // A never-published initial journal can be discarded after its
+            // orphan worker has already been adopted.
+            if self
+                .inner
+                .lock()
+                .await
+                .workers
+                .contains_key(&AppType::Codex)
+            {
+                let plan = self.plan_stop_for_app(AppType::Codex).await;
+                self.stop_planned_workers(&plan.pids, &plan.adopted_pids)
+                    .await;
+                self.persist_runtime_session().await?;
+            }
+        }
+        Ok(())
     }
 
     async fn adopt_persisted_workers_on_startup(&self) -> Result<(), String> {
@@ -147,7 +184,7 @@ impl Supervisor {
             };
             {
                 let mut inner = self.inner.lock().await;
-                inner.workers.insert(session.app_type.clone(), info);
+                inner.workers.insert(session.app_type.clone(), info.clone());
                 inner.cancelled_apps.remove(&session.app_type);
                 inner.shutdown_requested = false;
                 inner.restart.on_worker_started(Instant::now());
@@ -157,6 +194,10 @@ impl Supervisor {
                 session.app_type.as_str(),
                 session.pid
             );
+            let supervisor = self.clone();
+            tokio::spawn(async move {
+                supervisor.monitor_adopted_worker(info).await;
+            });
         }
         self.persist_runtime_session().await
     }
@@ -305,6 +346,80 @@ impl Supervisor {
         Ok(info)
     }
 
+    async fn apply_codex_aggregation(
+        &self,
+        selection: Option<codex_aggregation::Selection>,
+        codex_home: &std::path::Path,
+        config_identity: &str,
+    ) -> Result<(), String> {
+        let _spawn_guard = self.spawn_lock.lock().await;
+        let state_guard = state_coordination::acquire_restore_mutation_guard().await?;
+        codex_aggregation::require_directory(&self.db, codex_home).map_err(|e| e.to_string())?;
+        if config_identity != codex_aggregation::config_identity(&self.db) {
+            return Err("CC-Switch config directory differs from the running daemon; retry after switching to the daemon's configuration".into());
+        }
+        let active = codex_aggregation::has_session(&self.db).map_err(|err| err.to_string())?;
+        let selection = match selection {
+            Some(selection) if !active => {
+                return codex_aggregation::set_inactive(&self.db, selection)
+                    .map_err(|err| err.to_string())
+            }
+            Some(selection) => selection,
+            None if active => return Ok(()),
+            None => codex_aggregation::saved(&self.db).map_err(|err| err.to_string())?,
+        };
+        let app = AppType::Codex;
+        let (enabled, _) = self.db.get_proxy_flags_sync(app.as_str());
+        if !active
+            && (enabled
+                || self
+                    .db
+                    .get_live_backup(app.as_str())
+                    .await
+                    .map_err(|err| err.to_string())?
+                    .is_some())
+        {
+            return Err("Disable ordinary Codex proxy routing before enabling aggregation".into());
+        }
+        let addr = self
+            .db
+            .get_global_proxy_config()
+            .await
+            .map_err(|err| err.to_string())?
+            .listen_address;
+        if !addr
+            .parse::<std::net::IpAddr>()
+            .is_ok_and(|addr| addr.is_loopback())
+        {
+            return Err("Codex aggregation requires a loopback proxy listener".into());
+        }
+        let preferred_port = self
+            .db
+            .get_app_proxy_preferred_port("codex")
+            .map_err(|e| e.to_string())?;
+        let info = self.ensure_worker_locked(app.clone()).await?;
+        let result = if info.port != preferred_port {
+            Err("Codex aggregation requires its configured port; the port is already in use".into())
+        } else {
+            codex_aggregation::publish(&self.db, selection, &info.address, info.port)
+                .map_err(|err| err.to_string())
+        };
+        if result.is_ok() {
+            // The journal is authoritative. Startup also reconciles this
+            // derived status flag if interrupted after publication.
+            if let Err(error) = self.db.set_proxy_flags_sync("codex", true, false) {
+                log::warn!(
+                    "[daemon] published aggregation but could not update proxy status: {error}"
+                );
+            }
+        }
+        drop(state_guard);
+        if result.is_err() && !active {
+            self.stop_worker_after_enable_failure(app).await;
+        }
+        result
+    }
+
     async fn handle_ensure_worker(
         &self,
         app_type: &str,
@@ -319,6 +434,7 @@ impl Supervisor {
             }
         };
 
+        let _spawn_guard = self.spawn_lock.lock().await;
         if let Err(err) = self
             .proxy
             .validate_app_proxy_activation(&app, fallback_provider_id)
@@ -327,7 +443,6 @@ impl Supervisor {
             return Response::Error { message: err };
         }
 
-        let _spawn_guard = self.spawn_lock.lock().await;
         let info = match self.ensure_worker_locked(app.clone()).await {
             Ok(info) => info,
             Err(err) => return Response::Error { message: err },
@@ -604,7 +719,7 @@ impl Supervisor {
         }
     }
 
-    async fn handle_drop_takeover(&self, app_type: &str) -> Response {
+    async fn handle_drop_takeover(&self, app_type: &str, aggregation_only: bool) -> Response {
         let app = match parse_app_type(app_type) {
             Some(a) => a,
             None => {
@@ -615,6 +730,17 @@ impl Supervisor {
         };
 
         let _spawn_guard = self.spawn_lock.lock().await;
+        if aggregation_only {
+            match codex_aggregation::has_session(&self.db) {
+                Ok(true) => {}
+                Ok(false) => return Response::Ok,
+                Err(error) => {
+                    return Response::Error {
+                        message: error.to_string(),
+                    }
+                }
+            }
+        }
         let stop_plan = self.plan_stop_for_app(app.clone()).await;
         if let Err(err) = self.proxy.clear_daemon_takeover_for_app(app.as_str()).await {
             self.rollback_stop_plan_for_app(&app, stop_plan).await;
@@ -717,6 +843,11 @@ impl Supervisor {
         }
 
         let _spawn_guard = self.spawn_lock.lock().await;
+        if let Ok(true) = codex_aggregation::has_session(&self.db) {
+            if let Err(message) = self.proxy.clear_daemon_takeover_for_app("codex").await {
+                return Response::Error { message };
+            }
+        }
         if let Err(err) = self.proxy.set_global_enabled(false).await {
             return Response::Error {
                 message: err.to_string(),
@@ -786,7 +917,7 @@ impl Supervisor {
             let runtime_status = self.probe_worker_runtime_status(&info).await;
             workers.push(WorkerState {
                 app_type: info.app_type.as_str().to_string(),
-                running: true,
+                running: runtime_status.is_some(),
                 address: info.address.clone(),
                 port: info.port,
                 pid: Some(info.pid),
@@ -958,8 +1089,50 @@ impl Supervisor {
             log::warn!("[daemon] {app_key} worker pid={pid} stderr: {message}");
         }
 
+        self.handle_worker_lost(&app, pid, startup_failure).await;
+    }
+
+    async fn monitor_adopted_worker(&self, info: WorkerInfo) {
+        let mut misses = 0u8;
+        loop {
+            tokio::time::sleep(Duration::from_millis(500)).await;
+            let is_current = self
+                .inner
+                .lock()
+                .await
+                .workers
+                .get(&info.app_type)
+                .is_some_and(|current| current.pid == info.pid && current.adopted);
+            if !is_current {
+                return;
+            }
+            if self.probe_worker_runtime_status(&info).await.is_some() {
+                misses = 0;
+                continue;
+            }
+            misses = misses.saturating_add(1);
+            if misses < 4 {
+                continue;
+            }
+            log::warn!(
+                "[daemon] adopted {} worker pid={} stopped responding",
+                info.app_type.as_str(),
+                info.pid
+            );
+            self.handle_worker_lost(
+                &info.app_type,
+                info.pid,
+                Some("adopted worker stopped responding".into()),
+            )
+            .await;
+            return;
+        }
+    }
+
+    async fn handle_worker_lost(&self, app: &AppType, pid: u32, startup_failure: Option<String>) {
+        let app_key = app.as_str().to_string();
         let (intentional, has_remaining_workers, teardown_in_progress) =
-            self.record_worker_exit(&app, pid, startup_failure).await;
+            self.record_worker_exit(app, pid, startup_failure).await;
 
         let _ = self.persist_runtime_session().await;
 
@@ -972,8 +1145,12 @@ impl Supervisor {
             return;
         }
 
-        if let Err(err) = self.proxy.clear_daemon_takeover_for_app(app.as_str()).await {
-            log::warn!("[daemon] restore takeover for {app_key} failed: {err}");
+        let aggregation =
+            *app == AppType::Codex && codex_aggregation::has_session(&self.db).unwrap_or(false);
+        if !aggregation {
+            if let Err(err) = self.proxy.clear_daemon_takeover_for_app(app.as_str()).await {
+                log::warn!("[daemon] restore takeover for {app_key} failed: {err}");
+            }
         }
 
         let decision = {
@@ -1003,14 +1180,20 @@ impl Supervisor {
                     let mut inner = self.inner.lock().await;
                     inner.restart_count = inner.restart_count.saturating_add(1);
                 }
-                if let Err(err) = self.respawn_after_crash(app).await {
+                if let Err(err) = self.respawn_after_crash(app.clone()).await {
                     log::error!("[daemon] respawn {app_key} after crash failed: {err}");
+                    if aggregation {
+                        let _ = self.handle_drop_takeover(app.as_str(), true).await;
+                    }
                 }
             }
             Decision::GiveUp => {
                 log::error!(
                     "[daemon] {app_key} worker pid={pid} circuit-broke after repeated crashes"
                 );
+                if aggregation {
+                    let _ = self.handle_drop_takeover(app.as_str(), true).await;
+                }
                 if !has_remaining_workers && !teardown_in_progress {
                     self.shutdown_notify.notify_waiters();
                 }
@@ -1081,7 +1264,7 @@ impl Supervisor {
                     app.as_str()
                 ));
             }
-            let _info = self.ensure_worker_locked(app.clone()).await?;
+            let info = self.ensure_worker_locked(app.clone()).await?;
             {
                 let inner = self.inner.lock().await;
                 if inner.shutdown_requested
@@ -1090,6 +1273,20 @@ impl Supervisor {
                 {
                     return Err("proxy daemon is shutting down".to_string());
                 }
+            }
+            if app == AppType::Codex
+                && codex_aggregation::has_session(&self.db).map_err(|err| err.to_string())?
+            {
+                let _state_guard = state_coordination::acquire_restore_mutation_guard().await?;
+                if !codex_aggregation::endpoint_matches(&self.db, &info.address, info.port)
+                    .map_err(|e| e.to_string())?
+                {
+                    return Err(
+                        "Codex aggregation worker could not rebind its original endpoint".into(),
+                    );
+                }
+                codex_aggregation::recover_running(&self.db).map_err(|err| err.to_string())?;
+                return Ok(());
             }
             if let Err(err) = self.proxy.set_takeover_for_app(app.as_str(), true).await {
                 log::warn!(
@@ -1151,7 +1348,46 @@ impl Handler for Supervisor {
                 self.handle_ensure_worker(&app_type, fallback_provider_id.as_deref())
                     .await
             }
-            Request::DropTakeover { app_type } => self.handle_drop_takeover(&app_type).await,
+            Request::DropTakeover { app_type } => self.handle_drop_takeover(&app_type, false).await,
+            Request::SetCodexAggregation {
+                default,
+                members,
+                codex_home,
+                config_identity,
+            } => aggregation_response(
+                self.apply_codex_aggregation(
+                    Some(codex_aggregation::Selection { default, members }),
+                    &codex_home,
+                    &config_identity,
+                )
+                .await,
+            ),
+            Request::EnableCodexAggregation {
+                codex_home,
+                config_identity,
+            } => aggregation_response(
+                self.apply_codex_aggregation(None, &codex_home, &config_identity)
+                    .await,
+            ),
+            Request::DisableCodexAggregation {
+                codex_home,
+                config_identity,
+            } => {
+                match codex_aggregation::require_directory(&self.db, &codex_home).and_then(|_| {
+                    if config_identity == codex_aggregation::config_identity(&self.db) {
+                        Ok(())
+                    } else {
+                        Err(crate::error::AppError::Message(
+                            "CC-Switch config directory differs from the running daemon".into(),
+                        ))
+                    }
+                }) {
+                    Ok(()) => self.handle_drop_takeover("codex", true).await,
+                    Err(error) => Response::Error {
+                        message: error.to_string(),
+                    },
+                }
+            }
             Request::Status => self.handle_status().await,
             Request::WorkerHello {
                 pid,
@@ -1166,6 +1402,13 @@ impl Handler for Supervisor {
             Request::ReloadOutboundProxy => self.handle_reload_outbound_proxy().await,
             Request::Shutdown => self.handle_shutdown().await,
         }
+    }
+}
+
+fn aggregation_response(result: Result<(), String>) -> Response {
+    match result {
+        Ok(()) => Response::Ok,
+        Err(message) => Response::Error { message },
     }
 }
 
